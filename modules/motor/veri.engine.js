@@ -8,6 +8,7 @@
 // CORRIGIDO: RISCO DE INTERRUPÇÃO (ex-DESCONTINUIDADE) com situação cadastral
 // CORRIGIDO: RISCO DE INTEGRIDADE com situação cadastral
 // CORRIGIDO: PESO FINANCEIRO = 8.5 (50% do score global)
+// CORRIGIDO: RISCO ENTRE AS PARTES – com sinal (quem é maior)
 // ============================================================
 
 let config, metodologia;
@@ -249,7 +250,7 @@ function calcularDeterioracao(dados) {
 }
 
 // ============================================================
-// RISCO ENTRE AS PARTES
+// RISCO ENTRE AS PARTES – CORRIGIDO COM SINAL
 // ============================================================
 function aplicarFatoresRelacionais(base, relacionamento) {
     if (!relacionamento) return base;
@@ -293,17 +294,24 @@ function calcularRelacional(dados) {
     let porteSolicitante = solicitante.porte || config.DEFAULTS.PORTE_SOLICITANTE;
 
     if (analisado.tipo === 'pessoa') {
+        // Se for pessoa física, tratamos como porte menor que MEI
         const ordem = config.ORDEM_PORTE;
         const sol = ordem[porteSolicitante] || 3;
-        const anal = 0;
-        const diferencaPorte = Math.abs(sol - anal);
-        const regras = metodologia.REGRAS.RELACIONAL.DIFERENCA;
-        let relacional = regras[diferencaPorte] || 80;
+        const anal = 0; // PF tem "porte" 0
+        const diferencaPorte = sol - anal; // sempre positivo (solicitante > PF)
+
+        // Quando o analisado é PF, o risco é maior para o solicitante (pois PF tem menor capacidade)
+        var relacional = 70;
+        if (diferencaPorte >= 4) relacional = 85;
+        else if (diferencaPorte === 3) relacional = 75;
+        else if (diferencaPorte === 2) relacional = 65;
+        else if (diferencaPorte === 1) relacional = 55;
+
         relacional = aplicarFatoresRelacionais(relacional, relacionamento);
-        return { 
-            pontuacao: Math.round(relacional), 
-            porte_solicitante: porteSolicitante, 
-            porte_analisado: 'PESSOA_FISICA' 
+        return {
+            pontuacao: Math.round(relacional),
+            porte_solicitante: porteSolicitante,
+            porte_analisado: 'PESSOA_FISICA'
         };
     }
 
@@ -323,21 +331,39 @@ function calcularRelacional(dados) {
     const ordem = config.ORDEM_PORTE;
     const sol = ordem[porteSolicitante] || 3;
     const anal = ordem[porteAnalisado] || 3;
-    const diferencaPorte = Math.abs(sol - anal);
+
+    const diferencaPorte = sol - anal; // positivo = solicitante maior, negativo = analisado maior
 
     const regras = metodologia.REGRAS.RELACIONAL.DIFERENCA;
-    let relacional = regras[diferencaPorte] || 80;
+    var relacional = 30; // valor neutro (mesmo porte)
 
-    if (diferencaPorte >= 3) {
-        relacional = Math.min(100, relacional * 1.2);
+    // ============================================================
+    // CORREÇÃO: lógica com sinal (quem é maior)
+    // ============================================================
+    if (diferencaPorte === 0) {
+        relacional = 30; // mesmo porte – risco neutro
+    } else if (diferencaPorte < 0) {
+        // Analisado é maior que o solicitante → risco MENOR para o solicitante
+        var diffAbs = Math.abs(diferencaPorte);
+        if (diffAbs >= 4) relacional = 5;
+        else if (diffAbs === 3) relacional = 10;
+        else if (diffAbs === 2) relacional = 15;
+        else if (diffAbs === 1) relacional = 20;
+    } else {
+        // Solicitante é maior que o analisado → risco MAIOR para o solicitante
+        if (diferencaPorte >= 4) relacional = 90;
+        else if (diferencaPorte === 3) relacional = 75;
+        else if (diferencaPorte === 2) relacional = 60;
+        else if (diferencaPorte === 1) relacional = 45;
     }
 
+    // Aplica fatores relacionais (conhecimento, experiência, recomendação)
     relacional = aplicarFatoresRelacionais(relacional, relacionamento);
 
-    return { 
-        pontuacao: Math.round(relacional), 
-        porte_solicitante: porteSolicitante, 
-        porte_analisado: porteAnalisado 
+    return {
+        pontuacao: Math.round(relacional),
+        porte_solicitante: porteSolicitante,
+        porte_analisado: porteAnalisado
     };
 }
 
@@ -364,12 +390,12 @@ function getNivelRisco(contrib) {
 }
 
 function getNivelImpacto(dias) {
-    if (dias <= 1) return { nivel: 'Muito Baixo', cor: '🟢', classe: 'muito-baixo' };
-    if (dias <= 5) return { nivel: 'Baixo', cor: '🟢', classe: 'baixo' };
-    if (dias <= 10) return { nivel: 'Moderado', cor: '🟡', classe: 'moderado' };
-    if (dias <= 15) return { nivel: 'Alto', cor: '🟠', classe: 'alto' };
-    if (dias <= 20) return { nivel: 'Muito Alto', cor: '🔴', classe: 'muito-alto' };
-    return { nivel: 'Crítico', cor: '🔴🔴', classe: 'critico' };
+    if (dias <= 1) return { nivel: 'Muito Baixo', percentual: 3, cor: '🟢' };
+    if (dias <= 5.5) return { nivel: 'Baixo', percentual: 10, cor: '🟢' };
+    if (dias <= 10) return { nivel: 'Moderado', percentual: 30, cor: '🟡' };
+    if (dias <= 15) return { nivel: 'Alto', percentual: 45, cor: '🟠' };
+    if (dias <= 20) return { nivel: 'Muito Alto', percentual: 65, cor: '🔴' };
+    return { nivel: 'Crítico', percentual: 75, cor: '🔴🔴' };
 }
 
 function getNivelProbabilidade(percentual) {
@@ -520,9 +546,9 @@ function calcularRiscos(dados) {
 
     var negocioStr = dados.negocio || '';
     var isVenda = negocioStr.startsWith('vender');
-    
+
     var ticketUsado = financeiroResult.ticket_estimado || 0;
-    
+
     if (isVenda && dados.analisado && dados.analisado.faturamento_anual && dados.analisado.faturamento_anual > 0) {
         ticketUsado = dados.analisado.faturamento_anual / 12 / 30;
     }
@@ -549,11 +575,8 @@ function calcularRiscos(dados) {
     ];
 
     const totalPonderado = fatores.reduce((acc, f) => acc + (f.pontuacao * f.peso), 0);
-    // ------------------------------------------------------------
-    // CORREÇÃO: arredondar scoreGlobal e recuperabilidade para 1 casa decimal
-    // ------------------------------------------------------------
-    const scoreGlobal = Number((Math.min(99, Math.max(1, Math.round(totalPonderado / 6.0 * 10) / 10))).toFixed(1));
-    const recuperabilidade = Number((100 - scoreGlobal).toFixed(1));
+    const scoreGlobal = Math.min(99, Math.max(1, Math.round(totalPonderado / 6.0 * 10) / 10));
+    const recuperabilidade = Math.round((100 - scoreGlobal) * 10) / 10;
 
     const fatorDivisor = totalPonderado > 0 ? totalPonderado : 1;
     const riscos = fatores.map(f => {
@@ -629,7 +652,7 @@ function calcularRiscos(dados) {
     var analisadoRenda = dados.analisado.renda || 0;
     var analisadoFaturamentoAnual = dados.analisado.faturamento_anual || null;
     var analisadoPorte = dados.analisado.porte || 'MEDIO';
-    
+
     var diasAnalisado = calcularDiasComprometimento(
         valorNegocio,
         analisadoTipo,
