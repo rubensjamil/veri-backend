@@ -9,6 +9,7 @@
 // CORRIGIDO: RISCO DE INTEGRIDADE com situação cadastral
 // CORRIGIDO: PESO FINANCEIRO = 8.5 (50% do score global)
 // CORRIGIDO: RISCO ENTRE AS PARTES – com sinal (quem é maior)
+// CORRIGIDO: FINANCEIRO usa getNivelImpacto para pontuação (gigantes = 3%)
 // ============================================================
 
 let config, metodologia;
@@ -105,37 +106,16 @@ function calcularFinanceiro(dados) {
         fonte = 'valor_padrao';
     }
 
-    let proporcaoRaw = 0;
+    // Calcula dias de comprometimento
+    var diasComprometimento = 0;
     if (ticketUsado > 0 && valorParcela > 0) {
-        proporcaoRaw = valorParcela / ticketUsado;
+        diasComprometimento = valorParcela / ticketUsado;
     }
 
-    let financeiro = config.DEFAULTS.FINANCEIRO;
-    if (proporcaoRaw > 0) {
-        const isPFParte = (isCompra && solicitante.tipo === 'pessoa') || (isVenda && analisado.tipo === 'pessoa');
-
-        if (isPFParte) {
-            const comprometimentoPercent = proporcaoRaw * 100;
-            const regras = metodologia.REGRAS.FINANCEIRO.PF;
-            if (comprometimentoPercent >= regras.LIMITES[0]) financeiro = regras.VALORES[0];
-            else if (comprometimentoPercent >= regras.LIMITES[1]) financeiro = regras.VALORES[1];
-            else if (comprometimentoPercent >= regras.LIMITES[2]) financeiro = regras.VALORES[2];
-            else if (comprometimentoPercent >= regras.LIMITES[3]) financeiro = regras.VALORES[3];
-            else financeiro = regras.VALORES[4];
-        } else {
-            const regras = metodologia.REGRAS.FINANCEIRO.PJ;
-            if (proporcaoRaw < regras.LIMITES[0]) financeiro = regras.VALORES[0];
-            else if (proporcaoRaw < regras.LIMITES[1]) financeiro = regras.VALORES[1];
-            else if (proporcaoRaw < regras.LIMITES[2]) financeiro = regras.VALORES[2];
-            else if (proporcaoRaw < regras.LIMITES[3]) financeiro = regras.VALORES[3];
-            else if (proporcaoRaw < regras.LIMITES[4]) financeiro = regras.VALORES[4];
-            else financeiro = regras.VALORES[5];
-        }
-    }
-
-    if (negocio.tipo_pagamento === 'aprazo') {
-        financeiro = Math.min(100, financeiro * 1.2);
-    }
+    // Usa a função getNivelImpacto para obter o nível e percentual
+    var nivel = getNivelImpacto(diasComprometimento);
+    // A pontuação do fator financeiro é o percentual associado ao nível
+    var financeiro = nivel.percentual || 0;
 
     return {
         pontuacao: Math.round(financeiro),
@@ -294,13 +274,11 @@ function calcularRelacional(dados) {
     let porteSolicitante = solicitante.porte || config.DEFAULTS.PORTE_SOLICITANTE;
 
     if (analisado.tipo === 'pessoa') {
-        // Se for pessoa física, tratamos como porte menor que MEI
         const ordem = config.ORDEM_PORTE;
         const sol = ordem[porteSolicitante] || 3;
-        const anal = 0; // PF tem "porte" 0
-        const diferencaPorte = sol - anal; // sempre positivo (solicitante > PF)
+        const anal = 0;
+        const diferencaPorte = sol - anal;
 
-        // Quando o analisado é PF, o risco é maior para o solicitante (pois PF tem menor capacidade)
         var relacional = 70;
         if (diferencaPorte >= 4) relacional = 85;
         else if (diferencaPorte === 3) relacional = 75;
@@ -332,32 +310,26 @@ function calcularRelacional(dados) {
     const sol = ordem[porteSolicitante] || 3;
     const anal = ordem[porteAnalisado] || 3;
 
-    const diferencaPorte = sol - anal; // positivo = solicitante maior, negativo = analisado maior
+    const diferencaPorte = sol - anal;
 
     const regras = metodologia.REGRAS.RELACIONAL.DIFERENCA;
-    var relacional = 30; // valor neutro (mesmo porte)
+    var relacional = 30;
 
-    // ============================================================
-    // CORREÇÃO: lógica com sinal (quem é maior)
-    // ============================================================
     if (diferencaPorte === 0) {
-        relacional = 30; // mesmo porte – risco neutro
+        relacional = 30;
     } else if (diferencaPorte < 0) {
-        // Analisado é maior que o solicitante → risco MENOR para o solicitante
         var diffAbs = Math.abs(diferencaPorte);
         if (diffAbs >= 4) relacional = 5;
         else if (diffAbs === 3) relacional = 10;
         else if (diffAbs === 2) relacional = 15;
         else if (diffAbs === 1) relacional = 20;
     } else {
-        // Solicitante é maior que o analisado → risco MAIOR para o solicitante
         if (diferencaPorte >= 4) relacional = 90;
         else if (diferencaPorte === 3) relacional = 75;
         else if (diferencaPorte === 2) relacional = 60;
         else if (diferencaPorte === 1) relacional = 45;
     }
 
-    // Aplica fatores relacionais (conhecimento, experiência, recomendação)
     relacional = aplicarFatoresRelacionais(relacional, relacionamento);
 
     return {
@@ -366,7 +338,6 @@ function calcularRelacional(dados) {
         porte_analisado: porteAnalisado
     };
 }
-
 // ============================================
 // FUNÇÕES AUXILIARES
 // ============================================
