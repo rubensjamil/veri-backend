@@ -158,3 +158,4 @@ router.post('/webhook/stripe', express.raw({ type: 'application/json' }), async 
 });
 
 module.exports = router;
+module.exports.registrarTransacao = registrarTransacao;
