@@ -15,6 +15,15 @@ const fs = require("fs");
 const { Storage } = require("@google-cloud/storage");
 const csv = require("csv-parser");
 const crypto = require("crypto");
+const dns = require('dns').promises;
+const net = require('net');
+const https = require('https');
+const { getDomain: vlGetRegistrableDomain } = require('tldts');
+const { Pool: vlPool } = require('pg');
+const vlPoolInstance = new vlPool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: { rejectUnauthorized: false }
+});
 
 // ============================================================
 // CONFIGURA CREDENCIAIS DO GOOGLE CLOUD
@@ -1844,6 +1853,307 @@ app.post("/analisar-link", async function(req, res) {
             origem: origem
         });
 
+    } catch (err) {
+        console.error("Erro em /analisar-link:", err);
+        return res.status(500).json({ erro: err.message });
+    }
+});
+// ============================================================
+// VERI LINKS v2.1 — Regra booleana soberana + 4 estados + origem
+// SIGA = (nenhum RISCO_CONFIRMADO) E (pelo menos um SEGURANCA_COMPROVADA)
+// PARE = qualquer outro caso
+// ============================================================
+
+const VL_WHITELIST = [
+    'nubank.com.br','itau.com.br','bradesco.com.br','santander.com.br',
+    'caixa.gov.br','bb.com.br','inter.co','c6bank.com.br','picpay.com',
+    'mercadopago.com.br','pagseguro.uol.com.br','uol.com.br','stone.com.br',
+    'gov.br','planalto.gov.br','inss.gov.br','receita.fazenda.gov.br',
+    'serasa.com.br','spcbrasil.org.br','cnj.jus.br','stf.jus.br',
+    'google.com','google.com.br','facebook.com','instagram.com','whatsapp.com',
+    'youtube.com','apple.com','microsoft.com','amazon.com.br','amazon.com',
+    'linkedin.com','twitter.com','x.com','mercadolivre.com.br','magazineluiza.com.br',
+    'shopee.com.br','americanas.com.br','netflix.com','spotify.com','uber.com',
+    'ifood.com.br','rappi.com.br'
+];
+
+const VL_TLDS_RISCO = ['tk','ml','ga','cf','gq','xyz','top','click','link','work','country','stream','download','racing','win','bid','loan','date','party','trade','webcam','science','review'];
+const VL_ENCURTADORES = ['bit.ly','tinyurl.com','goo.gl','t.co','ow.ly','is.gd','buff.ly','rebrand.ly','cutt.ly','encurtador.com.br','encurta.net','bl.ink'];
+const VL_MARCAS = ['nubank','itau','bradesco','santander','caixa','bancodobrasil','inter','c6','picpay','mercadolivre','mercadopago','amazon','magalu','shopee','americanas','google','facebook','instagram','whatsapp','youtube','apple','microsoft','netflix','spotify','gov','inss','receita','serasa','spc','ifood','uber'];
+const VL_PALAVRAS_SOSIA = ['seguro','oficial','login','acesso','conta','atualizar','confirmar','verificar','suporte','central','atendimento','sac','seguranca'];
+
+const VL_ESTADO = { RISCO: 'RISCO_CONFIRMADO', INDICIO: 'INDICIO', SEGURANCA: 'SEGURANCA_COMPROVADA', INCONCLUSIVO: 'INCONCLUSIVO' };
+
+function vlNormalizarUrl(input) {
+    var u = String(input || '').trim();
+    if (!u) return null;
+    if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+    try { return new URL(u); } catch (e) { return null; }
+}
+
+function vlRaiz(hostname) {
+    try { var d = vlGetRegistrableDomain(hostname); return d || hostname.toLowerCase(); } catch (e) { return hostname.toLowerCase(); }
+}
+
+function vlEhIPPrivado(ip) {
+    if (!ip) return false;
+    var s = String(ip).toLowerCase();
+    if (s === '::1' || s === '0.0.0.0' || s === '127.0.0.1') return true;
+    if (/^127\./.test(s) || /^10\./.test(s) || /^192\.168\./.test(s)) return true;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(s)) return true;
+    if (/^169\.254\./.test(s)) return true;
+    if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(s)) return true;
+    if (/^fc|^fd|^fe80/.test(s)) return true;
+    return false;
+}
+
+function vlLevenshtein(a, b) {
+    var m = a.length, n = b.length;
+    if (!m) return n; if (!n) return m;
+    var dp = []; for (var i = 0; i <= m; i++) dp[i] = [i];
+    for (var j = 0; j <= n; j++) dp[0][j] = j;
+    for (var i2 = 1; i2 <= m; i2++) for (var j2 = 1; j2 <= n; j2++)
+        dp[i2][j2] = a[i2-1] === b[j2-1] ? dp[i2-1][j2-1] : 1 + Math.min(dp[i2-1][j2], dp[i2][j2-1], dp[i2-1][j2-1]);
+    return dp[m][n];
+}
+
+function vlMedirWhitelist(dominio) {
+    var host = dominio.toLowerCase();
+    var raiz = vlRaiz(host);
+    var exactMatch = VL_WHITELIST.indexOf(host) !== -1;
+    var raizMatch = VL_WHITELIST.indexOf(raiz) !== -1;
+    var subMatch = VL_WHITELIST.some(function (w) { return host.length > w.length && host.slice(-(w.length + 1)) === '.' + w; });
+    if (exactMatch || raizMatch || subMatch) {
+        return { medidor: 'whitelist', estado: VL_ESTADO.SEGURANCA, evidencia: { host: host, raiz: raiz, match: exactMatch ? 'exato' : (raizMatch ? 'raiz' : 'subdominio') } };
+    }
+    return { medidor: 'whitelist', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { host: host, raiz: raiz } };
+}
+
+function vlMedirMarcaDeclarada(dominio, marcaDeclarada) {
+    if (!marcaDeclarada || !String(marcaDeclarada).trim()) return { medidor: 'marca_declarada', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: 'marca não informada' } };
+    var marca = String(marcaDeclarada).toLowerCase().replace(/\s/g, '').replace(/-/g, '');
+    var raiz = vlRaiz(dominio);
+    var raizSemTld = raiz.replace(/\.[^.]+$/, '').replace(/\./g, '');
+    var confere = raiz.indexOf(marca + '.com.br') !== -1 || raiz.indexOf(marca + '.gov.br') !== -1 || raizSemTld === marca;
+    if (confere) return { medidor: 'marca_declarada', estado: VL_ESTADO.SEGURANCA, evidencia: { marca: marca, dominio_raiz: raiz, confere: true } };
+    return { medidor: 'marca_declarada', estado: VL_ESTADO.INDICIO, evidencia: { marca_declarada: marca, dominio_raiz: raiz, confere: false } };
+}
+
+async function vlMedirSSL(url) {
+    if (url.protocol !== 'https:') return { medidor: 'ssl', estado: VL_ESTADO.INDICIO, evidencia: { motivo: 'URL não usa HTTPS' } };
+    return new Promise(function (resolve) {
+        var req = https.request({ hostname: url.hostname, port: 443, method: 'HEAD', timeout: 5000, rejectUnauthorized: false }, function (res) {
+            var cert = res.socket.getPeerCertificate ? res.socket.getPeerCertificate() : null;
+            var valido = res.socket.authorized === true;
+            resolve({ medidor: 'ssl', estado: valido ? VL_ESTADO.SEGURANCA : VL_ESTADO.INDICIO, evidencia: { emissor: cert && cert.issuer ? (cert.issuer.O || cert.issuer.CN) : null, valido_ate: cert ? cert.valid_to : null, autorizado: valido } });
+        });
+        req.on('error', function (err) { resolve({ medidor: 'ssl', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: err.message } }); });
+        req.on('timeout', function () { req.destroy(); });
+        req.end();
+    });
+}
+
+async function vlMedirRDAP(dominio) {
+    try {
+        var resp = await fetch('https://rdap.org/domain/' + encodeURIComponent(dominio), { headers: { 'Accept': 'application/rdap+json' }, signal: AbortSignal.timeout(6000) });
+        if (!resp.ok) return { medidor: 'rdap', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: 'HTTP ' + resp.status } };
+        var data = await resp.json();
+        var ev = (data.events || []).find(function (e) { return e.eventAction === 'registration'; });
+        if (!ev || !ev.eventDate) return { medidor: 'rdap', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: 'data indisponível' } };
+        var dias = Math.floor((Date.now() - new Date(ev.eventDate).getTime()) / 86400000);
+        var estado = dias < 365 ? VL_ESTADO.INDICIO : VL_ESTADO.INCONCLUSIVO;
+        return { medidor: 'rdap', estado: estado, evidencia: { data_registro: ev.eventDate, idade_dias: dias } };
+    } catch (err) { return { medidor: 'rdap', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: err.message } }; }
+}
+
+function vlMedirEstrutura(url) {
+    var host = url.hostname.toLowerCase();
+    if (net.isIP(host) !== 0) {
+        if (vlEhIPPrivado(host)) return { medidor: 'estrutura', estado: VL_ESTADO.RISCO, evidencia: { motivo: 'IP privado/interno: ' + host } };
+        return { medidor: 'estrutura', estado: VL_ESTADO.INDICIO, evidencia: { motivo: 'IP no lugar de domínio: ' + host } };
+    }
+    var suspeitas = [];
+    var tld = host.split('.').pop();
+    if (VL_TLDS_RISCO.indexOf(tld) !== -1) suspeitas.push('TLD de risco: .' + tld);
+    if (url.port && url.port !== '80' && url.port !== '443') suspeitas.push('porta não-padrão: ' + url.port);
+    var partes = host.replace(/^www\./, '').split('.');
+    if (partes.length >= 4) suspeitas.push('subdomínio excessivo (' + partes.length + ' níveis)');
+    if (VL_ENCURTADORES.indexOf(vlRaiz(host)) !== -1) suspeitas.push('encurtador de URL');
+    if (suspeitas.length > 0) return { medidor: 'estrutura', estado: VL_ESTADO.INDICIO, evidencia: { suspeitas: suspeitas } };
+    return { medidor: 'estrutura', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { ok: true } };
+}
+
+function vlMedirSosia(dominio) {
+    var raiz = vlRaiz(dominio);
+    var raizSemTld = raiz.replace(/\.[^.]+$/, '').replace(/\./g, '');
+    var achados = [];
+    for (var i = 0; i < VL_MARCAS.length; i++) {
+        var m = VL_MARCAS[i];
+        if (raizSemTld === m) return { medidor: 'sosia', estado: VL_ESTADO.SEGURANCA, evidencia: { marca: m, motivo: 'domínio é a própria marca' } };
+        if (m.length >= 4 && raizSemTld.indexOf(m) !== -1) {
+            var extra = raizSemTld.replace(m, '');
+            if (extra && VL_PALAVRAS_SOSIA.some(function (p) { return extra.indexOf(p) !== -1; })) achados.push('marca "' + m + '" + palavra suspeita');
+        }
+        if (vlLevenshtein(raizSemTld, m) <= 2 && raizSemTld.length >= m.length - 2 && m.length >= 5) achados.push('parecido com "' + m + '"');
+    }
+    if (achados.length > 0) return { medidor: 'sosia', estado: VL_ESTADO.INDICIO, evidencia: { achados: achados } };
+    return { medidor: 'sosia', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { ok: true } };
+}
+
+async function vlMedirRedirect(url) {
+    var host = url.hostname;
+    if (net.isIP(host) !== 0 && vlEhIPPrivado(host)) {
+        return { medidor: 'redirect', estado: VL_ESTADO.RISCO, evidencia: { motivo: 'URL original aponta para IP privado' } };
+    }
+    var atual = url.toString(); var hops = 0; var urlFinal = atual; var historico = [atual];
+    try {
+        while (hops < 5) {
+            var resp = await fetch(atual, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(4000) });
+            if (resp.status >= 300 && resp.status < 400 && resp.headers.get('location')) {
+                var proxima = resp.headers.get('location');
+                if (!/^https?:\/\//i.test(proxima)) proxima = new URL(proxima, atual).toString();
+                try {
+                    var hostProx = new URL(proxima).hostname;
+                    if (net.isIP(hostProx) !== 0 && vlEhIPPrivado(hostProx)) {
+                        return { medidor: 'redirect', estado: VL_ESTADO.RISCO, evidencia: { motivo: 'redirect para IP privado: ' + hostProx, historico: historico } };
+                    }
+                    if (net.isIP(hostProx) === 0) {
+                        try {
+                            var resolved = await dns.lookup(hostProx);
+                            if (vlEhIPPrivado(resolved.address)) {
+                                return { medidor: 'redirect', estado: VL_ESTADO.RISCO, evidencia: { motivo: 'redirect cujo DNS resolve para IP privado: ' + resolved.address, historico: historico } };
+                            }
+                        } catch (dnsErr) { /* DNS falhou, continua */ }
+                    }
+                } catch (parseErr) { break; }
+                atual = proxima; historico.push(atual); urlFinal = atual; hops++;
+            } else { break; }
+        }
+    } catch (err) {
+        return { medidor: 'redirect', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: err.message } };
+    }
+    var raizOrig = vlRaiz(url.hostname), raizFinal = vlRaiz(new URL(urlFinal).hostname);
+    var mesmo = raizOrig === raizFinal;
+    var finalWhitelist = VL_WHITELIST.indexOf(raizFinal) !== -1;
+    if (!mesmo && !finalWhitelist) return { medidor: 'redirect', estado: VL_ESTADO.INDICIO, evidencia: { url_final: urlFinal, hops: hops, motivo: 'redirect para domínio não-whitelist' } };
+    if (hops > 3) return { medidor: 'redirect', estado: VL_ESTADO.INDICIO, evidencia: { url_final: urlFinal, hops: hops, motivo: 'muitos redirecionamentos' } };
+    return { medidor: 'redirect', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { url_final: urlFinal, hops: hops, mesmo_dominio: mesmo } };
+}
+
+async function vlMedirBrave(dominio, raizEhWhitelist) {
+    if (raizEhWhitelist) return { medidor: 'brave', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: 'dispensado (whitelist)' } };
+    if (!process.env.BRAVE_API_KEY) return { medidor: 'brave', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: 'chave ausente' } };
+    try {
+        var q = encodeURIComponent('site:reclameaqui.com.br "' + dominio + '"');
+        var resp = await fetch('https://api.search.brave.com/res/v1/web/search?q=' + q, { headers: { 'X-Subscription-Token': process.env.BRAVE_API_KEY, 'Accept': 'application/json' }, signal: AbortSignal.timeout(6000) });
+        if (!resp.ok) return { medidor: 'brave', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: 'HTTP ' + resp.status } };
+        var data = await resp.json();
+        var results = (data.web && data.web.results) || [];
+        var domLower = dominio.toLowerCase();
+        var comReclamacao = false;
+        for (var i = 0; i < results.length && i < 5; i++) {
+            var t = ((results[i].title || '') + ' ' + (results[i].description || '')).toLowerCase();
+            if (t.indexOf(domLower) !== -1 && (t.indexOf('reclama') !== -1 || t.indexOf('golpe') !== -1 || t.indexOf('fraude') !== -1)) { comReclamacao = true; break; }
+        }
+        if (comReclamacao) return { medidor: 'brave', estado: VL_ESTADO.INDICIO, evidencia: { motivo: 'reclamações encontradas no Reclame Aqui', total: results.length } };
+        return { medidor: 'brave', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: 'sem reclamações pertinentes' } };
+    } catch (err) { return { medidor: 'brave', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: err.message } }; }
+}
+
+function vlMedirOrigem(origem) {
+    if (!origem) return { medidor: 'origem', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { motivo: 'origem não informada' } };
+    if (origem === 'whatsapp' || origem === 'sms') return { medidor: 'origem', estado: VL_ESTADO.INDICIO, evidencia: { origem: origem, motivo: 'canal comum em golpes' } };
+    return { medidor: 'origem', estado: VL_ESTADO.INCONCLUSIVO, evidencia: { origem: origem } };
+}
+
+function vlCalcularVeredito(medicoes) {
+    var temRisco = false, temSeguranca = false;
+    for (var i = 0; i < medicoes.length; i++) {
+        if (medicoes[i].estado === VL_ESTADO.RISCO) temRisco = true;
+        if (medicoes[i].estado === VL_ESTADO.SEGURANCA) temSeguranca = true;
+    }
+    if (temRisco) return { recomendacao: 'PARE', motivo: 'Foram identificadas evidências e riscos de segurança que não recomendam prosseguir.' };
+    if (!temSeguranca) return { recomendacao: 'PARE', motivo: 'Não há evidência de segurança que fundamente prosseguir.' };
+    return { recomendacao: 'SIGA', motivo: 'A verificação encontrou evidências que fundamentam prosseguir.' };
+}
+
+app.post("/analisar-link", async function (req, res) {
+    try {
+        var urlOriginal = req.body.url;
+        var origem = req.body.origem || null;
+        var marcaDeclarada = req.body.marca_declarada || null;
+        if (!urlOriginal) return res.status(400).json({ erro: "URL não informada" });
+        var url = vlNormalizarUrl(urlOriginal);
+        if (!url) return res.status(400).json({ erro: "URL inválida" });
+        var dominio = url.hostname.toLowerCase();
+        var raiz = vlRaiz(dominio);
+        var raizEhWhitelist = VL_WHITELIST.indexOf(raiz) !== -1 || VL_WHITELIST.indexOf(dominio) !== -1;
+
+        var mWhitelist = vlMedirWhitelist(dominio);
+        var mMarca = vlMedirMarcaDeclarada(dominio, marcaDeclarada);
+        var mEstrutura = vlMedirEstrutura(url);
+        var mSosia = vlMedirSosia(dominio);
+        var mOrigem = vlMedirOrigem(origem);
+
+        var resultados = await Promise.all([
+            vlMedirSSL(url),
+            vlMedirRDAP(dominio),
+            vlMedirRedirect(url),
+            vlMedirBrave(dominio, raizEhWhitelist)
+        ]);
+        var mSSL = resultados[0], mRDAP = resultados[1], mRedirect = resultados[2], mBrave = resultados[3];
+
+        var medicoes = [mWhitelist, mMarca, mSSL, mRDAP, mEstrutura, mSosia, mRedirect, mBrave, mOrigem];
+        var veredito = vlCalcularVeredito(medicoes);
+
+        var registroIntegridade = {
+            url_normalizada: url.toString(),
+            dominio: dominio,
+            raiz: raiz,
+            origem: origem,
+            marca_declarada: marcaDeclarada,
+            medicoes: medicoes,
+            veredito: veredito,
+            versao_motor: 'veri-links-2.1',
+            timestamp: new Date().toISOString()
+        };
+        var hashIntegridade = crypto.createHash('sha256').update(JSON.stringify(registroIntegridade)).digest('hex');
+
+        var registroCanonico = {
+            url_normalizada: url.toString(),
+            origem: origem,
+            marca_declarada: marcaDeclarada,
+            medicoes: medicoes.map(function (m) { return { m: m.medidor, e: m.estado }; }),
+            versao_motor: 'veri-links-2.1'
+        };
+        var hashRepetibilidade = crypto.createHash('sha256').update(JSON.stringify(registroCanonico)).digest('hex');
+
+        try {
+            var temSsl = mSSL.estado === VL_ESTADO.SEGURANCA;
+            var temReclamacao = mBrave.estado === VL_ESTADO.INDICIO;
+            var existente = await vlPoolInstance.query('SELECT id FROM analisados_links WHERE dominio = $1 LIMIT 1', [dominio]);
+            var linkId;
+            if (existente.rows.length > 0) {
+                linkId = existente.rows[0].id;
+                await vlPoolInstance.query('UPDATE analisados_links SET ultima_analise_em = NOW(), vezes_analisado = vezes_analisado + 1, tem_ssl = $1, tem_reclamacoes = $2 WHERE id = $3', [temSsl, temReclamacao, linkId]);
+            } else {
+                var inserted = await vlPoolInstance.query('INSERT INTO analisados_links (url_original, dominio, tem_ssl, tem_reclamacoes, ultima_analise_em) VALUES ($1, $2, $3, $4, NOW()) RETURNING id', [url.toString(), dominio, temSsl, temReclamacao]);
+                linkId = inserted.rows[0].id;
+            }
+            await vlPoolInstance.query(
+                "INSERT INTO analises (produto, documento_solicitante, recomendacao_original, metodologia_versao, observacao, hash_auditoria, url_analisada_id) VALUES ('links', 'SEM_DOC', $1, 'veri-links-2.1', $2, $3, $4)",
+                [veredito.recomendacao, JSON.stringify(registroIntegridade), hashIntegridade, linkId]
+            );
+        } catch (dbErr) {
+            console.warn('Erro ao salvar análise de link (não bloqueia resposta):', dbErr.message);
+        }
+
+        return res.json({
+            recomendacao: veredito.recomendacao,
+            motivo: veredito.motivo,
+            hash: hashIntegridade,
+            hash_repetibilidade: hashRepetibilidade
+        });
     } catch (err) {
         console.error("Erro em /analisar-link:", err);
         return res.status(500).json({ erro: err.message });
