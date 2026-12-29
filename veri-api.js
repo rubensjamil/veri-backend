@@ -1730,7 +1730,7 @@ async function iniciarServidor() {
     });
 }
 
-iniciarServidor();
+//iniciarServidor();
 // ============================================================
 // ROTA: /analisar-link (VERI-LINKS)
 // ============================================================
