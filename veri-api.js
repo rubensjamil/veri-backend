@@ -856,7 +856,7 @@ app.post("/analisar", async function(req, res) {
                     dados.analisado.situacao = complemento.situacao;
                     dados.analisado.site = complemento.site || dados.analisado.site;
                     dados.analisado.uf = complemento.uf || dados.analisado.uf;
-                    dados.analisado.qsa = complemento.qsa || [];
+                    dados.analisado.qsa = complemento.qsa || []
                 }
             }
         }
@@ -1743,121 +1743,6 @@ async function iniciarServidor() {
 // ============================================================
 // ROTA: /analisar-link (VERI-LINKS)
 // ============================================================
-app.post("/analisar-link", async function(req, res) {
-    try {
-        var urlOriginal = req.body.url;
-        var origem = req.body.origem || null;
-
-        if (!urlOriginal) {
-            return res.status(400).json({ erro: "URL não informada" });
-        }
-
-        if (!urlOriginal.match(/^https?:\/\//)) {
-            urlOriginal = "https://" + urlOriginal;
-        }
-
-        var urlObj;
-        try {
-            urlObj = new URL(urlOriginal);
-        } catch (e) {
-            return res.status(400).json({ erro: "URL inválida" });
-        }
-
-        var dominio = urlObj.hostname.replace(/^www\./, "");
-        var temSsl = urlOriginal.startsWith("https://");
-
-        var palavrasRisco = ["pix", "gov", "beneficio", "urgente", "regularizacao", "premio", "sorteio", "ganhe", "gratis", "bloqueio", "liberacao", "taxa"];
-        var palavrasEncontradas = [];
-        var urlLower = urlOriginal.toLowerCase();
-        for (var i = 0; i < palavrasRisco.length; i++) {
-            if (urlLower.indexOf(palavrasRisco[i]) !== -1) {
-                palavrasEncontradas.push(palavrasRisco[i]);
-            }
-        }
-
-        var marcasFamosas = ["nubank", "itau", "bradesco", "santander", "caixa", "mercadolivre", "mercadopago", "gov", "inss", "receita", "sebrae", "amazon", "magalu", "shopee"];
-        var temSosia = false;
-        for (var j = 0; j < marcasFamosas.length; j++) {
-            if (dominio.indexOf(marcasFamosas[j]) !== -1) {
-                var dominioOficial = marcasFamosas[j] + ".com.br";
-                if (dominio !== dominioOficial && dominio.indexOf(dominioOficial) === -1) {
-                    temSosia = true;
-                    break;
-                }
-            }
-        }
-
-        // Pesquisa externa via Brave (se a chave estiver configurada)
-        var braveSuspeito = false;
-        if (process.env.BRAVE_API_KEY) {
-            try {
-                var queryBrave = encodeURIComponent(dominio + " golpe OR fraude OR reclamação");
-                var braveResp = await fetch("https://api.search.brave.com/res/v1/web/search?q=" + queryBrave, {
-                    headers: {
-                        "X-Subscription-Token": process.env.BRAVE_API_KEY,
-                        "Accept": "application/json"
-                    }
-                });
-                if (braveResp.ok) {
-                    var braveData = await braveResp.json();
-                    var resultados = (braveData.web && braveData.web.results) || [];
-                    for (var b = 0; b < resultados.length; b++) {
-                        var txt = ((resultados[b].title || "") + " " + (resultados[b].description || "")).toLowerCase();
-                        if (txt.indexOf("golpe") !== -1 || txt.indexOf("fraude") !== -1 || txt.indexOf("reclamação") !== -1 || txt.indexOf("reclamacao") !== -1) {
-                            braveSuspeito = true;
-                            break;
-                        }
-                    }
-                }
-            } catch (braveErr) {
-                console.warn("Brave search falhou:", braveErr.message);
-            }
-        }
-
-        var recomendacao = "SIGA";
-        var motivos = [];
-
-        if (!temSsl) {
-            recomendacao = "PARE";
-            motivos.push("O link não tem SSL (cadeado de segurança).");
-        }
-
-        if (temSosia) {
-            recomendacao = "PARE";
-            motivos.push("O domínio parece imitar uma marca famosa.");
-        }
-
-        if (braveSuspeito) {
-            recomendacao = "PARE";
-            motivos.push("A pesquisa externa encontrou sinais de risco.");
-        }
-
-        if (palavrasEncontradas.length > 0 && recomendacao === "SIGA") {
-            motivos.push("Atenção: o link contém palavras de risco (" + palavrasEncontradas.join(", ") + ").");
-        }
-
-        if (origem && (origem === "whatsapp" || origem === "sms" || origem === "email") && recomendacao === "SIGA") {
-            motivos.push("O link veio por " + origem + ", um canal comum em golpes.");
-        }
-
-        if (recomendacao === "SIGA" && motivos.length === 0) {
-            motivos.push("O link tem SSL e não foram encontrados sinais de risco.");
-        }
-
-        return res.json({
-            url: urlOriginal,
-            dominio: dominio,
-            tem_ssl: temSsl,
-            recomendacao: recomendacao,
-            motivos: motivos,
-            origem: origem
-        });
-
-    } catch (err) {
-        console.error("Erro em /analisar-link:", err);
-        return res.status(500).json({ erro: err.message });
-    }
-});
 // ============================================================
 // VERI LINKS v2.1 — Regra booleana soberana + 4 estados + origem
 // SIGA = (nenhum RISCO_CONFIRMADO) E (pelo menos um SEGURANCA_COMPROVADA)
